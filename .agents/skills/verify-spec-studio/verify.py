@@ -48,6 +48,7 @@ from verifylib import (  # noqa: E402
     pick_port,
     pid_alive,
     port_owner,
+    process_command,
     print_result,
     read_json,
     save_state,
@@ -191,14 +192,38 @@ def cleanup_processes(state: dict[str, Any]) -> list[str]:
     messages = []
     # 웹부터 닫고 데몬을 닫는다. foreign이면 terminate_owned_pid가 절대 죽이지 않는다.
     for role, fragment in (("web", "http.server"), ("daemon", "daemon.mjs")):
+        pid = int(state[f"{role}_pid"])
+        if pid == 0:
+            messages.append(f"{role}: 시작 전 placeholder — 건너뜀")
+            continue
         messages.append(
             terminate_owned_pid(
-                int(state[f"{role}_pid"]),
+                pid,
                 int(state[f"{role}_port"]),
                 fragment,
             )
         )
     return messages
+
+
+def cleanup_owned_state(state: dict[str, Any]) -> tuple[list[str], bool, list[str], list[str]]:
+    messages = cleanup_processes(state)
+    time.sleep(0.3)
+    leftovers = []
+    for role in ("daemon", "web"):
+        if int(state[f"{role}_pid"]) == 0:
+            continue
+        owner = port_owner(int(state[f"{role}_port"]))
+        if owner is not None:
+            leftovers.append(f"{role} 포트 {state[f'{role}_port']} owner pid {owner}")
+    owned_alive = []
+    for role, fragment in (("web", "http.server"), ("daemon", "daemon.mjs")):
+        pid = int(state[f"{role}_pid"])
+        if pid != 0 and pid_alive(pid) and fragment in process_command(pid):
+            owned_alive.append(f"{role} pid {pid} 생존")
+    refused = any("종료하지 않음" in message or "SIGKILL하지 않음" in message for message in messages)
+    ok = not refused and not leftovers and not owned_alive
+    return messages, ok, leftovers, owned_alive
 
 
 def launch(as_json: bool) -> int:
@@ -218,7 +243,17 @@ def launch(as_json: bool) -> int:
 
     old_state = load_state()
     if old_state is not None:
-        cleanup_processes(old_state)
+        messages, cleanup_ok, leftovers, owned_alive = cleanup_owned_state(old_state)
+        if not cleanup_ok:
+            payload = {
+                "ok": False,
+                "messages": [*messages, "state 유지 — 다시 cleanup 실행"],
+                "leftovers": leftovers,
+                "owned_alive": owned_alive,
+                "state_retained": True,
+            }
+            print_result(payload, as_json, "launch: FAIL — 기존 인스턴스 정리 실패, state 유지")
+            return 1
         clear_state()
 
     if not DAEMON.exists():
@@ -265,6 +300,36 @@ def launch(as_json: bool) -> int:
     write_json(WEB_BUILD_META, {"daemon_port": daemon_port, "web_port": web_port, "built_at": datetime.now(timezone.utc).isoformat(), "out_dir": str(WEB_DIST)})
     write_json(PORTS_FILE, {"daemon_port": daemon_port, "web_port": web_port})
 
+    daemon_url = f"http://127.0.0.1:{daemon_port}"
+    web_url = f"http://127.0.0.1:{web_port}"
+    user_db = ROOT / ".data" / "spec-studio.db"
+    user_db_info = {
+        "path": str(user_db),
+        "exists": user_db.exists(),
+        "mtime_ns": user_db.stat().st_mtime_ns if user_db.exists() else None,
+    }
+    state = {
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "daemon_pid": 0,
+        "web_pid": 0,
+        "daemon_port": daemon_port,
+        "web_port": web_port,
+        "daemon_url": daemon_url,
+        "web_url": web_url,
+        "db": str(daemon_db),
+        "web_dist": str(WEB_DIST),
+        "schema_version": EXPECTED_SCHEMA_VERSION,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "phase": "starting",
+        "user_db_before": user_db_info,
+        "isolation": {
+            "daemon_port_default_avoided": daemon_port != 8787,
+            "db_under_run_dir": str(daemon_db).startswith(str(run_dir)),
+            "web_dist": str(WEB_DIST),
+            "api_keys_removed": True,
+        },
+    }
     daemon_env = os.environ.copy()
     daemon_env["SPEC_STUDIO_PORT"] = str(daemon_port)
     daemon_env["SPEC_STUDIO_DB"] = str(daemon_db)
@@ -279,8 +344,8 @@ def launch(as_json: bool) -> int:
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    daemon_url = f"http://127.0.0.1:{daemon_port}"
-    web_url = f"http://127.0.0.1:{web_port}"
+    state["daemon_pid"] = daemon_proc.pid
+    save_state(state)
     if not wait_http_ok(f"{daemon_url}/api/health", timeout=12, origin=web_url):
         daemon_proc.terminate()
         payload = {"ok": False, "run_dir": str(run_dir), "daemon_log": str(run_dir / "daemon.log")}
@@ -294,6 +359,8 @@ def launch(as_json: bool) -> int:
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
+    state["web_pid"] = web_proc.pid
+    save_state(state)
     if not wait_http_ok(web_url, timeout=12):
         web_proc.terminate()
         daemon_proc.terminate()
@@ -302,33 +369,8 @@ def launch(as_json: bool) -> int:
         return 1
 
     status, health = http_json(f"{daemon_url}/api/health", origin=web_url)
-    user_db = ROOT / ".data" / "spec-studio.db"
-    user_db_info = {
-        "path": str(user_db),
-        "exists": user_db.exists(),
-        "mtime_ns": user_db.stat().st_mtime_ns if user_db.exists() else None,
-    }
-    state = {
-        "run_id": run_id,
-        "run_dir": str(run_dir),
-        "daemon_pid": daemon_proc.pid,
-        "web_pid": web_proc.pid,
-        "daemon_port": daemon_port,
-        "web_port": web_port,
-        "daemon_url": daemon_url,
-        "web_url": web_url,
-        "db": str(daemon_db),
-        "web_dist": str(WEB_DIST),
-        "schema_version": int(health.get("schemaVersion", EXPECTED_SCHEMA_VERSION)) if isinstance(health, dict) and status == 200 else EXPECTED_SCHEMA_VERSION,
-        "started_at": datetime.now(timezone.utc).isoformat(),
-        "user_db_before": user_db_info,
-        "isolation": {
-            "daemon_port_default_avoided": daemon_port != 8787,
-            "db_under_run_dir": str(daemon_db).startswith(str(run_dir)),
-            "web_dist": str(WEB_DIST),
-            "api_keys_removed": True,
-        },
-    }
+    state["schema_version"] = int(health.get("schemaVersion", EXPECTED_SCHEMA_VERSION)) if isinstance(health, dict) and status == 200 else EXPECTED_SCHEMA_VERSION
+    state["phase"] = "ready"
     save_state(state)
     final = doctor_report(include_prereqs=True)
     ok = final["status"] == "healthy"
@@ -468,16 +510,19 @@ def cleanup_cmd(as_json: bool) -> int:
         payload = {"ok": False, "doctor": report, "messages": ["foreign_instance라 cleanup을 거부합니다."]}
         print_result(payload, as_json, "cleanup: FAIL — foreign_instance 거부")
         return 2
-    messages = cleanup_processes(state)
-    clear_state()
-    time.sleep(0.3)
-    leftovers = []
-    for role in ("daemon", "web"):
-        owner = port_owner(int(state[f"{role}_port"]))
-        if owner is not None:
-            leftovers.append(f"{role} 포트 {state[f'{role}_port']} owner pid {owner}")
-    ok = not any("종료하지 않음" in message for message in messages) and not leftovers
-    payload = {"ok": ok, "messages": messages, "leftovers": leftovers, "run_dir": state["run_dir"]}
+    messages, ok, leftovers, owned_alive = cleanup_owned_state(state)
+    if ok:
+        clear_state()
+    else:
+        messages.append("state 유지 — 다시 cleanup 실행")
+    payload = {
+        "ok": ok,
+        "messages": messages,
+        "leftovers": leftovers,
+        "owned_alive": owned_alive,
+        "state_retained": not ok,
+        "run_dir": state["run_dir"],
+    }
     print_result(payload, as_json, f"cleanup: {'OK' if ok else 'FAIL'} — " + "; ".join(messages))
     return 0 if ok else 1
 

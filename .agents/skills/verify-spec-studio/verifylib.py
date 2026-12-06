@@ -183,6 +183,17 @@ def prerequisite_report() -> dict[str, Any]:
         "detail": out.splitlines()[0] if out else "pnpm 없음",
         "fix": "pnpm 9을 설치하세요: npm install -g pnpm@9.15.4",
     }
+    missing_node_modules = [str(path.relative_to(ROOT)) for path in (ROOT / "node_modules", ROOT / "apps" / "web" / "node_modules") if not path.exists()]
+    checks["dependencies"] = {
+        "ok": not missing_node_modules,
+        "detail": "root·apps/web node_modules 존재" if not missing_node_modules else "없음: " + ", ".join(missing_node_modules),
+        "fix": "pnpm install --frozen-lockfile",
+    }
+    checks["daemon_build"] = {
+        "ok": DAEMON.exists(),
+        "detail": str(DAEMON) if DAEMON.exists() else f"{DAEMON} 없음",
+        "fix": "pnpm daemon:build",
+    }
     python311 = shutil.which("python3.11") or ("/opt/homebrew/bin/python3.11" if Path("/opt/homebrew/bin/python3.11").exists() else None)
     code, out = run_capture([python311, "--version"] if python311 else ["python3.11", "--version"])
     checks["python3.11+"] = {
@@ -227,6 +238,8 @@ def foreign_or_owner_report(state: dict[str, Any]) -> dict[str, Any]:
         owner = port_owner(port)
         command = process_command(owner) if owner is not None else ""
         rows.append({"role": role, "port": port, "expected_pid": expected, "owner_pid": owner, "command": command})
+        if expected == 0:
+            continue
         if owner is not None and owner != expected:
             foreign.append(f"{role} 포트 {port}는 pid {owner}({command or '명령 확인 불가'})가 듣고 있음")
     return {"ports": rows, "foreign": foreign}
@@ -251,17 +264,15 @@ def doctor_report(include_prereqs: bool = True) -> dict[str, Any]:
     base["state"] = state
     ports_saved = read_json(PORTS_FILE, {}) or {}
     if state is None:
-        foreign = []
+        notices = []
         for role in ("daemon", "web"):
             port = ports_saved.get(f"{role}_port")
             if isinstance(port, int):
                 owner = port_owner(port)
                 if owner is not None:
-                    foreign.append(f"{role} 포트 {port}는 상태 파일 없이 pid {owner}가 듣고 있음")
-        if foreign:
-            base.update(status="foreign_instance", exit_code=2, reasons=foreign)
-        else:
-            base.update(status="no_instance", exit_code=1, reasons=["상태 파일이 없고 예약 포트도 비어 있습니다."])
+                    notices.append(f"예약 포트 {port}({role})가 pid {owner}에 점유됨 — launch가 새 포트로 진행")
+        reasons = ["상태 파일이 없습니다."] if notices else ["상태 파일이 없고 예약 포트도 비어 있습니다."]
+        base.update(status="no_instance", exit_code=1, reasons=[*reasons, *notices])
         return base
 
     ownership = foreign_or_owner_report(state)
@@ -418,4 +429,14 @@ def terminate_owned_pid(pid: int, port: int, expected_fragment: str) -> str:
         if not pid_alive(pid):
             return f"pid {pid}: SIGTERM 종료"
         time.sleep(0.1)
-    return f"pid {pid}: SIGTERM 후에도 생존 — SIGKILL은 하지 않음"
+    if not pid_alive(pid):
+        return f"pid {pid}: SIGTERM 종료"
+    if port_owner(port) != pid or expected_fragment not in process_command(pid):
+        return f"pid {pid}: SIGTERM 후 생존하지만 소유권 재확인 실패 — SIGKILL하지 않음"
+    os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return f"pid {pid}: SIGKILL 종료"
+        time.sleep(0.1)
+    return f"pid {pid}: SIGKILL 후에도 생존"
