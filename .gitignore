@@ -36,6 +36,7 @@ spec-studio-*.json
 # End-to-end scratch
 .e2e/
 .e2e*/
+.verify/
 
 # Python harness bytecode
 __pycache__/
